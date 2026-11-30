@@ -1,11 +1,13 @@
 package com.example.webflux.security;
 
 import java.net.InetSocketAddress;
+import java.net.URI;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
+import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.mock.http.server.reactive.MockServerHttpRequest;
@@ -180,7 +182,59 @@ class EgovApiSecurityFilterTest {
         }
     }
 
+    @Test
+    @DisplayName("경로 매개변수·퍼센트 인코딩으로 바꾼 MCP 경로도 키 없이는 403")
+    void encodedOrParameterizedMcpPathIsRejected() {
+        // Spring 라우터는 ';' 뒤의 경로 매개변수를 떼고 퍼센트 인코딩을 풀어서 /mcp 로 매칭한다.
+        // 필터가 원문 문자열로만 비교하면 이 요청들이 키 검사 없이 MCP 핸들러에 도달한다.
+        for (String path : new String[] { "/mcp;probe=1", "/%6dcp", "/%6Dcp;x=1", "/mcp/;a=b" }) {
+            MockServerWebExchange exchange = exchangeFor(rawRequest(HttpMethod.POST, path));
+            assertThat(routedTo("/mcp", exchange) || routedTo("/mcp/**", exchange))
+                    .as("라우터가 %s 를 MCP 엔드포인트로 보는지", path).isTrue();
+
+            filter(KEY).filter(exchange, failingChain()).block();
+
+            assertThat(exchange.getResponse().getStatusCode())
+                    .as("path %s", path).isEqualTo(HttpStatus.FORBIDDEN);
+        }
+    }
+
+    @Test
+    @DisplayName("규칙 A - 경로를 바꿔도 외부 IP 의 재인덱싱·상태 조회는 403")
+    void encodedOrParameterizedLocalhostPathIsRejected() {
+        String[][] cases = {
+                { "POST", "/api/documents/reindex;probe=1", "/api/documents/reindex" },
+                { "POST", "/api/documents/%72eindex", "/api/documents/reindex" },
+                { "GET", "/api/documents/status;x=1", "/api/documents/status" },
+                { "GET", "/api/%64ocuments/status", "/api/documents/status" },
+        };
+        for (String[] c : cases) {
+            MockServerWebExchange exchange = exchangeFor(rawRequest(HttpMethod.valueOf(c[0]), c[1])
+                    .remoteAddress(new InetSocketAddress("10.0.0.5", 54321)));
+            assertThat(routedTo(c[2], exchange)).as("라우터가 %s 를 %s 로 보는지", c[1], c[2]).isTrue();
+
+            filter(KEY).filter(exchange, failingChain()).block();
+
+            assertThat(exchange.getResponse().getStatusCode())
+                    .as("%s %s", c[0], c[1]).isEqualTo(HttpStatus.FORBIDDEN);
+        }
+    }
+
     // helpers
+
+    /**
+     * 경로를 인코딩 그대로 담은 요청. MockServerHttpRequest.post(String) 은 문자열을 URI 템플릿으로
+     * 보고 '%' 를 '%25' 로 다시 인코딩하므로, 퍼센트 인코딩 우회를 검사하려면 URI 로 직접 만든다.
+     */
+    private MockServerHttpRequest.BaseBuilder<?> rawRequest(HttpMethod method, String path) {
+        return MockServerHttpRequest.method(method, URI.create("http://localhost" + path));
+    }
+
+    /** Spring WebFlux 라우터와 같은 방식(PathPattern)으로 경로가 일치하는지. */
+    private boolean routedTo(String pattern, MockServerWebExchange exchange) {
+        return org.springframework.web.util.pattern.PathPatternParser.defaultInstance.parse(pattern)
+                .matches(exchange.getRequest().getPath().pathWithinApplication());
+    }
 
     private EgovApiSecurityFilter filter(String configuredKey) {
         return new EgovApiSecurityFilter(propsWith(configuredKey), new ObjectMapper(), "/mcp");
