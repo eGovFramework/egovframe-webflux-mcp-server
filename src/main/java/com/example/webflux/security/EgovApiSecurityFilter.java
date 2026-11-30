@@ -4,11 +4,14 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.http.server.PathContainer;
 import org.springframework.http.server.reactive.ServerHttpResponse;
 import org.springframework.stereotype.Component;
 import org.springframework.web.server.ServerWebExchange;
 import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
+import org.springframework.web.util.pattern.PathPattern;
+import org.springframework.web.util.pattern.PathPatternParser;
 
 import com.example.webflux.config.SecurityProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -53,7 +56,7 @@ import reactor.core.publisher.Mono;
  * 2. 이 코드는 이벤트 루프 스레드에서 돈다.
  *
  * subscribeOn 이 없으므로 구독한 스레드, 즉 Netty 이벤트 루프(reactor-http-nio-N)에서 실행된다.
- * 지금은 문자열 비교와 주소 변환 로직밖에 없으므로 상관 없지만
+ * 지금은 경로 패턴 비교와 주소 변환 로직밖에 없으므로 상관 없지만
  * 키를 app.security.api-keys 목록 대신 DB 나 외부 인증 서버에서 조회하는 블로킹 호출이 걸려 버리면 문제가 생기므로
  * 그때는 Mono 로 비동기화하거나 subscribeOn(Schedulers.boundedElastic()) 으로 빼야 한다.
  */
@@ -62,8 +65,15 @@ import reactor.core.publisher.Mono;
 @Order(-100)
 public class EgovApiSecurityFilter implements WebFilter {
 
-    private static final String REINDEX_PATH = "/api/documents/reindex";
-    private static final String STATUS_PATH  = "/api/documents/status";
+    /*
+     * 보호 대상 판정은 Spring WebFlux 라우터와 같은 PathPattern 매칭으로 한다.
+     * 라우터는 ';' 뒤의 경로 매개변수를 떼고 퍼센트 인코딩을 풀어 비교하므로, 원문 문자열을
+     * equals 로 비교하면 /mcp;x=1, /%6dcp 처럼 표현만 바꾼 요청이 검사를 건너뛰고 핸들러에 닿는다.
+     * 같은 파서·같은 경로(pathWithinApplication)로 판정해야 필터와 라우터의 해석이 어긋나지 않는다.
+     */
+    private static final PathPatternParser PARSER = PathPatternParser.defaultInstance;
+    private static final PathPattern REINDEX_PATTERN = PARSER.parse("/api/documents/reindex");
+    private static final PathPattern STATUS_PATTERN  = PARSER.parse("/api/documents/status");
 
     private static final String HEADER_API_KEY = "X-MCP-API-Key";
 
@@ -83,7 +93,8 @@ public class EgovApiSecurityFilter implements WebFilter {
     private final ObjectMapper objectMapper;
 
     /** 자동 구성이 전송 계층에 쓰는 것과 같은 프로퍼티. 엔드포인트를 바꿔도 규칙 B가 따라간다. */
-    private final String mcpEndpoint;
+    private final PathPattern mcpPattern;
+    private final PathPattern mcpSubPathPattern;
 
     public EgovApiSecurityFilter(
             SecurityProperties securityProperties,
@@ -91,16 +102,18 @@ public class EgovApiSecurityFilter implements WebFilter {
             @Value("${spring.ai.mcp.server.streamable-http.mcp-endpoint:/mcp}") String mcpEndpoint) {
         this.securityProperties = securityProperties;
         this.objectMapper = objectMapper;
-        this.mcpEndpoint = mcpEndpoint;
+        this.mcpPattern = PARSER.parse(mcpEndpoint);
+        this.mcpSubPathPattern = PARSER.parse(mcpEndpoint + "/**");
     }
 
     @Override
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
-        String path   = exchange.getRequest().getPath().value();
+        String path   = exchange.getRequest().getPath().value();   // 로그용 원문
+        PathContainer routePath = exchange.getRequest().getPath().pathWithinApplication();
         String method = exchange.getRequest().getMethod().name();
 
         // 규칙 A: localhost 전용
-        if (isLocalhostOnly(path, method)) {
+        if (isLocalhostOnly(routePath, method)) {
             String remoteAddr = resolveRemoteAddr(exchange);
             if (!isLocalhost(remoteAddr)) {
                 log.warn("[보안] 외부 IP에서 localhost 전용 경로 접근 차단 - path: {}, addr: {}",
@@ -111,7 +124,7 @@ public class EgovApiSecurityFilter implements WebFilter {
         }
 
         // 규칙 B: MCP 엔드포인트는 API 키 필요
-        if (isMcpPath(path)) {
+        if (isMcpPath(routePath)) {
             String apiKey = exchange.getRequest().getHeaders().getFirst(HEADER_API_KEY);
             if (!securityProperties.isValidKey(apiKey)) {
                 AuthFailure failure = classifyAuthFailure(apiKey);
@@ -124,14 +137,14 @@ public class EgovApiSecurityFilter implements WebFilter {
         return chain.filter(exchange);
     }
 
-    private boolean isLocalhostOnly(String path, String method) {
-        return (REINDEX_PATH.equals(path) && "POST".equals(method))
-                || (STATUS_PATH.equals(path) && "GET".equals(method));
+    private boolean isLocalhostOnly(PathContainer path, String method) {
+        return (REINDEX_PATTERN.matches(path) && "POST".equals(method))
+                || (STATUS_PATTERN.matches(path) && "GET".equals(method));
     }
 
     /** POST(메시지) · GET(SSE) · DELETE(세션 종료)가 모두 이 경로로 온다. */
-    private boolean isMcpPath(String path) {
-        return path.equals(mcpEndpoint) || path.startsWith(mcpEndpoint + "/");
+    private boolean isMcpPath(PathContainer path) {
+        return mcpPattern.matches(path) || mcpSubPathPattern.matches(path);
     }
 
     /**
