@@ -116,7 +116,7 @@ class EgovApiSecurityFilterTest {
     @DisplayName("MCP 엔드포인트가 아닌 경로는 키 없이도 통과한다")
     void nonMcpPathIsUntouched() {
         AtomicBoolean passed = new AtomicBoolean(false);
-        MockServerWebExchange exchange = exchangeFor(MockServerHttpRequest.get("/swagger-ui.html"));
+        MockServerWebExchange exchange = exchangeFor(MockServerHttpRequest.get("/favicon.ico"));
 
         filter(KEY).filter(exchange, recordingChain(passed)).block();
 
