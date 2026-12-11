@@ -223,7 +223,3 @@ app:
         # 참고 측정치: 청크 크기가 4000자이던 이전 설정에서 0.30 → recall@3 0.80 / 0.40 → 0.57 / 0.60 → 0.31.
         # 현재 chunk-size(400 토큰) 기준으로 다시 잰 값은 아니다. 문서와 청크 설정을 바꾸면 다시 측정한다.
         word-similarity-threshold: 0.30
-
-# Springdoc (Swagger)
-springdoc:
-  paths-to-exclude: /mcp/**

@@ -31,7 +31,7 @@ import reactor.core.publisher.Mono;
  * 규칙 B - MCP 엔드포인트:
  *   유효한 X-MCP-API-Key 헤더가 없으면 403
  *
- * 그 외 경로(Swagger 등)는 관여하지 않고 다음 필터로 통과.
+ * 그 외 경로는 관여하지 않고 다음 필터로 통과.
  *
  * MCP 도구 안에서 검사하는 방법도 있지만 도구 안에서 검사하려면 HTTP 헤더를 도구까지 전달하는 경로(McpTransportContext)가 필요하고,
  * 자동 구성된 전송 계층 빈을 빌더로 다시 만들어야 하는 번거로움이 있다.

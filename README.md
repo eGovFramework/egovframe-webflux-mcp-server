@@ -54,7 +54,6 @@ MCP 클라이언트의 요청에 따라 문서 검색·적재 도구를 노출�
 | MCP 타입 | ASYNC / STREAMABLE HTTP |
 | 벡터 DB | PostgreSQL + PGVector (localhost:5434, DB: mcpdb) |
 | 임베딩 모델 | ONNX (ko-sroberta 계열, 768차원, jar 외부 경로) |
-| Swagger UI | http://localhost:9090/swagger-ui.html |
 
 ---
 
@@ -339,7 +338,6 @@ MCP 경로(`/mcp/**`)와 별개로 서버 파일시스템 문서를 관리하는
 | 용도 | URL |
 |------|-----|
 | MCP 엔드포인트 | `http://localhost:9090/mcp` |
-| Swagger UI | `http://localhost:9090/swagger-ui.html` |
 | 인덱싱 상태 | `http://localhost:9090/api/documents/status` |
 
 ---
@@ -484,9 +482,6 @@ app:
         enabled: false                  # true 시 문장경계 인지 스플리터(EgovKoreanSentenceSplitter) 사용
     normalization:
       normalize-newlines: true          # true면 문단 경계(빈 줄) 규칙 무력화. 아래 "한국어 문장경계 청킹" 참고
-
-springdoc:
-  paths-to-exclude: /mcp/**            # Swagger에서 MCP 경로 제외
 ```
 
 ---
@@ -570,7 +565,6 @@ app:
 | 인덱싱 중 409 Conflict | 재인덱싱 이미 진행 중 | `/api/documents/status` 확인 후 완료 대기 |
 | Sampling 요약 미생성 | 클라이언트의 LLM 백엔드가 응답하지 않거나, 클라이언트가 Sampling 미지원 | 클라이언트 쪽 LLM 기동·설정 확인. 서버는 자체 모델이 없어 대체 생성하지 않음. 어느 쪽이든 적재 자체는 성공하고 `document_metadata.summary` 에 사유가 괄호 문구로 남음(`(Sampling 미지원)` · `(요약 실패)` 등). |
 | 하이브리드 검색 결과 수 < topK | RRF 결과 중 lexical 전용 문서는 본문 없어 제외 | 정상 동작. `app.rag.top-k` 를 늘리거나 `app.rag.hybrid.weight.dense` 를 올리면 제외된 뒤에 남는 결과 수가 늘어날 수 있음. dense 유사도 하한(`app.rag.similarity-threshold`)을 넘는 문서가 적으면 늘지 않음. |
-| Swagger에 MCP API 없음 | 의도된 동작 | `/mcp/**`는 Swagger 제외. `/api/documents/**`만 표시. |
 | 문서와 무관한 질문에도 `searchDocuments` 가 호출됨 | `rag_assistant` 지시문을 따르는 정도가 모델마다 다름. 같은 지시문으로도 호출하는 모델과 하지 않는 모델이 있음 | 서버에서 막을 수 없음. 도구 호출 여부는 모델이 정하고 서버는 지시문만 내려줌. 다른 모델로 바꾸거나, 클라이언트에서 지시문 적용을 끄고 질의. |
 
 ---
