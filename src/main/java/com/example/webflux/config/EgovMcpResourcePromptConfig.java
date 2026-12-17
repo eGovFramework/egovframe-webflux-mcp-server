@@ -15,6 +15,9 @@ import org.springframework.stereotype.Component;
 
 import com.example.webflux.service.EgovDocumentSearchService;
 
+import io.modelcontextprotocol.spec.McpSchema.CompleteResult;
+import io.modelcontextprotocol.spec.McpSchema.CompleteResult.CompleteCompletion;
+
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import reactor.core.publisher.Mono;
@@ -58,6 +61,9 @@ public class EgovMcpResourcePromptConfig {
      * 여기에 값을 추가하면 분기도 함께 고쳐야 한다.
      */
     private static final List<String> STRICT_VALUES = List.of("false", "true");
+
+    /** MCP completion 규격(2025-11-25)이 정한 응답 한 번의 후보 수 상한. */
+    static final int MAX_COMPLETION_VALUES = 100;
 
     private final EgovDocumentSearchService documentSearchService;
 
@@ -128,12 +134,24 @@ public class EgovMcpResourcePromptConfig {
      *
      * 템플릿만 만들고 McpComplete 를 만들지 않으면 클라이언트가 변수 자동완성을 시도할 때
      * -32602 AsyncCompletionSpecification not found 가 난다.
+     *
+     * 규격은 응답 한 번에 후보를 최대 100개까지 담게 한다. List<String> 을 돌려주면 mcp-annotations 가
+     * 개수를 자르지 않으므로 CompleteResult 를 직접 만든다. 후보가 더 많으면 이름순 앞 100개만 보내고
+     * total 에 전체 개수, hasMore 에 true 를 넣는다.
      */
     @McpComplete(uri = "resource://documents/{filename}")
-    public Mono<List<String>> completeFilename(String prefix) {
+    public Mono<CompleteResult> completeFilename(String prefix) {
         String p = prefix == null ? "" : prefix.trim().toLowerCase();
         return documentSearchService.listIndexedFilenames()
-                .map(names -> names.stream().filter(n -> n.toLowerCase().startsWith(p)).toList());
+                .map(names -> {
+                    List<String> matched = names.stream()
+                            .filter(n -> n.toLowerCase().startsWith(p))
+                            .sorted()
+                            .toList();
+                    boolean hasMore = matched.size() > MAX_COMPLETION_VALUES;
+                    List<String> values = hasMore ? matched.subList(0, MAX_COMPLETION_VALUES) : matched;
+                    return new CompleteResult(new CompleteCompletion(values, matched.size(), hasMore));
+                });
     }
 
     /**

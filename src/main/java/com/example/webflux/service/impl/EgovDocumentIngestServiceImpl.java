@@ -103,9 +103,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
      * 처리 흐름:
      *   0. 타 클라이언트 덮어쓰기 차단 / 해시 변경 감지 (미변경 페이지 스킵)
      *   1. 콘텐츠 수신 → 텍스트 추출 (PDF는 base64 디코딩, MD/TXT는 UTF-8 직접 처리)   [Progress 1/4]
-     *   1.5 민감정보(PII) 마스킹 (기본 비활성. Sampling 으로 원문이 나가기 전에 적용)
+     *   1.5 콘텐츠 정규화 후 민감정보(PII) 마스킹 (마스킹은 기본 비활성. Sampling 으로 원문이 나가기 전에 적용)
      *   2. Sampling → 클라이언트 Ollama로 문서 요약 요청   [Progress 2/4]
-     *   3. 콘텐츠 정규화 + 마스킹 재적용 + 청킹   [Progress 3/4]
+     *   3. 청킹 (1.5 단계 결과를 그대로 쓴다)   [Progress 3/4]
      *   4. 변경 페이지의 구버전 벡터 삭제 후 임베딩 저장 + 메타데이터 저장   [Progress 4/4]
      *
      * @param ctx          MCP 컨텍스트 (Progress/Sampling 전송용)

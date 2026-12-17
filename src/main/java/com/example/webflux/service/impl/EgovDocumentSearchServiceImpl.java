@@ -126,7 +126,11 @@ public class EgovDocumentSearchServiceImpl extends EgovAbstractServiceImpl imple
             return sb.toString();
 
         }).subscribeOn(Schedulers.boundedElastic())
-          .onErrorReturn("문서 검색 중 오류가 발생했습니다.");
+          // 오류를 안내 문구로 바꿔 정상 결과처럼 돌려주면 isError 가 false 라서 클라이언트 코드가 성공으로
+          // 처리한다. 정해진 문구의 예외로 바꿔 던지면 mcp-annotations 가 isError=true 결과로 만든다.
+          // 원래 예외에는 SQL 이나 경로가 들어 있을 수 있으므로 로그에만 남긴다.
+          .doOnError(e -> log.error("문서 검색 실패", e))
+          .onErrorMap(e -> new IllegalStateException("문서 검색 중 오류가 발생했습니다."));
     }
 
     /**
@@ -164,7 +168,10 @@ public class EgovDocumentSearchServiceImpl extends EgovAbstractServiceImpl imple
             return sb.toString();
 
         }).subscribeOn(Schedulers.boundedElastic())
-          .onErrorReturn("지식 베이스 조회 중 오류가 발생했습니다.");
+          // searchDocuments 와 같은 이유로 예외로 끝낸다.
+          // resource://documents/index 도 이 메서드를 쓰므로 그쪽에서는 JSON-RPC 오류로 응답한다.
+          .doOnError(e -> log.error("지식 베이스 조회 실패", e))
+          .onErrorMap(e -> new IllegalStateException("지식 베이스 조회 중 오류가 발생했습니다."));
     }
 
     /**
