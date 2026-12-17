@@ -113,6 +113,37 @@ class EgovApiSecurityFilterTest {
     }
 
     @Test
+    @DisplayName("허용 목록에 없는 Origin 은 키가 맞아도 403")
+    void foreignOriginIsRejectedEvenWithValidKey() {
+        // DNS 리바인딩 공격 페이지는 Origin 이 공격자 도메인으로 온다.
+        for (String origin : new String[] { "http://evil.example", "http://evil.example:9090", "null" }) {
+            MockServerWebExchange exchange = exchangeFor(MockServerHttpRequest.post("/mcp")
+                    .header("X-MCP-API-Key", KEY)
+                    .header("Origin", origin));
+
+            filter(KEY).filter(exchange, failingChain()).block();
+
+            assertThat(exchange.getResponse().getStatusCode())
+                    .as("origin %s", origin).isEqualTo(HttpStatus.FORBIDDEN);
+        }
+    }
+
+    @Test
+    @DisplayName("이 PC의 브라우저 도구에서 온 Origin 은 키가 맞으면 통과한다")
+    void loopbackOriginPasses() {
+        for (String origin : new String[] { "http://localhost:6274", "http://127.0.0.1:6274", "http://[::1]:6274" }) {
+            AtomicBoolean passed = new AtomicBoolean(false);
+            MockServerWebExchange exchange = exchangeFor(MockServerHttpRequest.post("/mcp")
+                    .header("X-MCP-API-Key", KEY)
+                    .header("Origin", origin));
+
+            filter(KEY).filter(exchange, recordingChain(passed)).block();
+
+            assertThat(passed).as("origin %s", origin).isTrue();
+        }
+    }
+
+    @Test
     @DisplayName("MCP 엔드포인트가 아닌 경로는 키 없이도 통과한다")
     void nonMcpPathIsUntouched() {
         AtomicBoolean passed = new AtomicBoolean(false);
@@ -179,6 +210,24 @@ class EgovApiSecurityFilterTest {
 
             assertThat(passed).as("loopback %s", loopback).isTrue();
             assertThat(exchange.getResponse().getStatusCode()).isNull();
+        }
+    }
+
+    @Test
+    @DisplayName("규칙 A - 루프백 연결이어도 다른 사이트 Origin 의 재인덱싱·상태 조회는 403")
+    void foreignOriginCannotUseLocalhostOnlyPaths() {
+        // 서버 PC의 브라우저가 외부 페이지의 지시로 보낸 요청은 연결 상대가 127.0.0.1 이다.
+        // 루프백 확인만으로는 막을 수 없으므로 Origin 으로 거른다.
+        String[][] cases = { { "POST", "/api/documents/reindex" }, { "GET", "/api/documents/status" } };
+        for (String[] c : cases) {
+            MockServerWebExchange exchange = exchangeFor(rawRequest(HttpMethod.valueOf(c[0]), c[1])
+                    .header("Origin", "http://evil.example")
+                    .remoteAddress(new InetSocketAddress("127.0.0.1", 54321)));
+
+            filter(KEY).filter(exchange, failingChain()).block();
+
+            assertThat(exchange.getResponse().getStatusCode())
+                    .as("%s %s", c[0], c[1]).isEqualTo(HttpStatus.FORBIDDEN);
         }
     }
 

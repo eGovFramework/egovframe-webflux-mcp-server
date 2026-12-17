@@ -1,5 +1,8 @@
 package com.example.webflux.security;
 
+import java.util.List;
+import java.util.Map;
+
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.annotation.Order;
 import org.springframework.http.HttpStatus;
@@ -16,6 +19,8 @@ import org.springframework.web.util.pattern.PathPatternParser;
 import com.example.webflux.config.SecurityProperties;
 import com.fasterxml.jackson.databind.ObjectMapper;
 
+import io.modelcontextprotocol.server.transport.DefaultServerTransportSecurityValidator;
+import io.modelcontextprotocol.server.transport.ServerTransportSecurityException;
 import io.modelcontextprotocol.spec.McpSchema;
 
 import lombok.extern.slf4j.Slf4j;
@@ -24,12 +29,24 @@ import reactor.core.publisher.Mono;
 /**
  * 엔드포인트 접근 통제 필터.
  *
+ * 두 규칙 모두 Origin 을 먼저 본다.
+ *   Origin 헤더가 있는데 app.security.allowed-origins 에 없으면 403. 루프백 연결이어도, 키가 맞아도 막는다.
+ *
  * 규칙 A - localhost 전용 경로 (서버 로컬에서만 호출):
  *   POST /api/documents/reindex, GET /api/documents/status
  *   → RemoteAddr이 127.0.0.1 또는 ::1이 아니면 403
  *
  * 규칙 B - MCP 엔드포인트:
  *   유효한 X-MCP-API-Key 헤더가 없으면 403
+ *
+ * Origin 검사는 MCP 전송 규격(2026-07-28)이 DNS 리바인딩 방어용으로 요구하는 항목이다.
+ * 규칙 A 경로는 MCP 가 아니라 규격 대상은 아니지만 더 필요하다. 서버 PC의 브라우저가 외부 페이지의 지시로
+ * 보낸 요청도 연결 상대는 127.0.0.1 이라 루프백 확인을 통과하고, 이 경로에는 키도 없다.
+ * 재인덱싱은 본문도 헤더도 필요 없어서 아무 웹페이지의 fetch 한 줄로 실행될 수 있었다.
+ * 비교는 SDK 의 DefaultServerTransportSecurityValidator 에 맡긴다. 전송 계층 빈에 끼우는 대신
+ * 이 필터에서 부르는 이유는 아래 키 검사를 여기 둔 이유와 같다.
+ * Origin 은 브라우저가 붙이는 헤더다. 전용 클라이언트는 웹 화면이 있지만 MCP 호출은 서버 쪽 WebClient 가 보내므로
+ * Origin 이 없고 이 검사에 걸리지 않는다.
  *
  * 그 외 경로는 관여하지 않고 다음 필터로 통과.
  *
@@ -76,6 +93,7 @@ public class EgovApiSecurityFilter implements WebFilter {
     private static final PathPattern STATUS_PATTERN  = PARSER.parse("/api/documents/status");
 
     private static final String HEADER_API_KEY = "X-MCP-API-Key";
+    private static final String HEADER_ORIGIN = "Origin";
 
     /**
      * 403 본문에 넣는 JSON-RPC 오류 코드.
@@ -96,6 +114,9 @@ public class EgovApiSecurityFilter implements WebFilter {
     private final PathPattern mcpPattern;
     private final PathPattern mcpSubPathPattern;
 
+    /** Host 목록은 비워 둔다. 비어 있으면 SDK 검증기는 Host 를 보지 않는다. */
+    private final DefaultServerTransportSecurityValidator originValidator;
+
     public EgovApiSecurityFilter(
             SecurityProperties securityProperties,
             ObjectMapper objectMapper,
@@ -104,6 +125,9 @@ public class EgovApiSecurityFilter implements WebFilter {
         this.objectMapper = objectMapper;
         this.mcpPattern = PARSER.parse(mcpEndpoint);
         this.mcpSubPathPattern = PARSER.parse(mcpEndpoint + "/**");
+        this.originValidator = DefaultServerTransportSecurityValidator.builder()
+                .allowedOrigins(securityProperties.getAllowedOrigins())
+                .build();
     }
 
     @Override
@@ -112,8 +136,23 @@ public class EgovApiSecurityFilter implements WebFilter {
         PathContainer routePath = exchange.getRequest().getPath().pathWithinApplication();
         String method = exchange.getRequest().getMethod().name();
 
+        boolean localhostOnly = isLocalhostOnly(routePath, method);
+        boolean mcpPath = isMcpPath(routePath);
+
+        // 두 규칙 공통: 허용되지 않은 출처의 브라우저 요청 차단
+        if (localhostOnly || mcpPath) {
+            String origin = exchange.getRequest().getHeaders().getFirst(HEADER_ORIGIN);
+            if (!isAllowedOrigin(origin)) {
+                // 브라우저에서 온 요청이므로 전용 클라이언트용 JSON-RPC 본문은 붙이지 않는다.
+                // -32001 을 붙이면 전용 클라이언트가 '키 문제' 로 안내하게 된다.
+                log.warn("[보안] 허용되지 않은 Origin 의 요청 차단 - path: {}, origin: {}", path, origin);
+                exchange.getResponse().setStatusCode(HttpStatus.FORBIDDEN);
+                return exchange.getResponse().setComplete();
+            }
+        }
+
         // 규칙 A: localhost 전용
-        if (isLocalhostOnly(routePath, method)) {
+        if (localhostOnly) {
             String remoteAddr = resolveRemoteAddr(exchange);
             if (!isLocalhost(remoteAddr)) {
                 log.warn("[보안] 외부 IP에서 localhost 전용 경로 접근 차단 - path: {}, addr: {}",
@@ -124,7 +163,7 @@ public class EgovApiSecurityFilter implements WebFilter {
         }
 
         // 규칙 B: MCP 엔드포인트는 API 키 필요
-        if (isMcpPath(routePath)) {
+        if (mcpPath) {
             String apiKey = exchange.getRequest().getHeaders().getFirst(HEADER_API_KEY);
             if (!securityProperties.isValidKey(apiKey)) {
                 AuthFailure failure = classifyAuthFailure(apiKey);
@@ -140,6 +179,19 @@ public class EgovApiSecurityFilter implements WebFilter {
     private boolean isLocalhostOnly(PathContainer path, String method) {
         return (REINDEX_PATTERN.matches(path) && "POST".equals(method))
                 || (STATUS_PATTERN.matches(path) && "GET".equals(method));
+    }
+
+    /** Origin 이 없으면 통과한다. 있으면 허용 목록과 비교한다. */
+    private boolean isAllowedOrigin(String origin) {
+        if (origin == null) {
+            return true;
+        }
+        try {
+            originValidator.validateHeaders(Map.of(HEADER_ORIGIN, List.of(origin)));
+            return true;
+        } catch (ServerTransportSecurityException e) {
+            return false;
+        }
     }
 
     /** POST(메시지) · GET(SSE) · DELETE(세션 종료)가 모두 이 경로로 온다. */

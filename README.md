@@ -327,7 +327,7 @@ MCP 경로(`/mcp/**`)와 별개로 서버 파일시스템 문서를 관리하는
 | `GET` | `/api/documents/status` | localhost 전용 | ETL 진행 상태 조회 |
 | `POST` | `/api/documents/reindex` | localhost 전용 | 서버 로컬 문서 전체 재인덱싱 (202/409) |
 
-> localhost 전용 경로는 외부 IP에서 호출 시 `EgovApiSecurityFilter`가 403을 반환한다. 판정은 **연결을 맺은 상대 주소**로만 한다. `X-Forwarded-For` 는 클라이언트가 임의로 넣을 수 있어 보지 않는다. 리버스 프록시 뒤에 두면 모든 요청이 프록시 주소에서 들어오므로, 어느 주소에서 온 요청까지 localhost 로 볼지 먼저 정해야 한다.
+> localhost 전용 경로는 외부 IP에서 호출 시 `EgovApiSecurityFilter`가 403을 반환한다. 판정은 **연결을 맺은 상대 주소**로만 한다. `X-Forwarded-For` 는 클라이언트가 임의로 넣을 수 있어 보지 않는다. 리버스 프록시 뒤에 두면 모든 요청이 프록시 주소에서 들어오므로, 어느 주소에서 온 요청까지 localhost 로 볼지 먼저 정해야 한다. 서버 PC의 브라우저가 외부 웹페이지의 지시로 보낸 요청도 연결 상대는 `127.0.0.1` 이므로, 이런 요청은 Origin 으로 따로 거른다([보안 구조](#보안-구조)).
 >
 > 문서 파일 추가는 서버의 `DOCUMENT_BASE_PATH` 디렉터리에 직접 복사 후 `/api/documents/reindex` 호출로 적재하거나, MCP `ingestDocument` 도구(텍스트는 UTF-8, 바이너리는 base64 전송)를 사용한다.
 
@@ -348,8 +348,18 @@ MCP 경로(`/mcp/**`)와 별개로 서버 파일시스템 문서를 관리하는
 
 | 규칙 | 대상 | 조건 | 거부 |
 |------|------|------|------|
-| A. localhost 제한 | `POST /api/documents/reindex`, `GET /api/documents/status` | **직접 연결된** 원격 주소가 `127.0.0.1`/`::1` | 403 |
-| B. MCP 키 | MCP 엔드포인트 전체 (`/mcp`) | 유효한 `X-MCP-API-Key` 헤더 | 403 |
+| A. 출처·localhost 제한 | `POST /api/documents/reindex`, `GET /api/documents/status` | Origin 헤더가 있으면 허용 목록에 있을 것, **직접 연결된** 원격 주소가 `127.0.0.1`/`::1` | 403 |
+| B. 출처·MCP 키 | MCP 엔드포인트 전체 (`/mcp`) | Origin 헤더가 있으면 허용 목록에 있을 것, 유효한 `X-MCP-API-Key` 헤더 | 403 |
+
+두 규칙 모두 Origin 을 먼저 본다. MCP 전송 규격(2026-07-28)이 DNS 리바인딩 방어용으로 요구하는 검사로, Origin 이 있는데 `app.security.allowed-origins` 에 없으면 루프백 연결이어도, 키가 맞아도 403 이다. 규칙 A 경로는 MCP 가 아니라 규격 대상은 아니지만 이 검사가 더 필요하다. 서버 PC의 브라우저가 외부 웹페이지의 지시로 보낸 요청도 연결 상대는 `127.0.0.1` 이라 루프백 확인을 통과하고, 이 경로에는 키도 없기 때문이다. 기본 목록은 `http://localhost:*`, `http://127.0.0.1:*`, `http://[::1]:*` 이다. 비교는 MCP SDK 의 `DefaultServerTransportSecurityValidator` 로 한다.
+
+Origin 은 브라우저가 붙이는 헤더라서, 브라우저를 거치지 않고 이 서버를 부르는 클라이언트는 이 검사에 걸리지 않는다. 전용 클라이언트도 웹 화면이 있지만 이 서버를 부르는 쪽은 브라우저가 아니다. 브라우저는 전용 클라이언트까지만 요청하고, MCP 호출은 전용 클라이언트의 Java 코드(MCP SDK 의 WebClient 전송)가 보낸다.
+
+```
+브라우저 ──(Origin 있음)──> 전용 클라이언트 :8080 ──(Origin 없음, X-MCP-API-Key)──> MCP 서버 :9090
+```
+
+VS Code 와 curl 도 Origin 을 보내지 않는다. 브라우저 화면의 JavaScript 가 이 서버를 직접 부르도록 만들 때만 그 화면의 출처를 `allowed-origins` 에 추가한다.
 
 규칙 B는 도구마다가 아니라 **MCP 엔드포인트 전체**에 적용된다. 두 규칙 모두 Spring 라우터와 같은 경로 매칭으로 판정하므로, 경로 매개변수(`/mcp;x=1`)나 퍼센트 인코딩(`/%6dcp`)처럼 표현만 바꾼 요청도 같은 경로로 보고 검사한다. 검색·조회·리소스·프롬프트·적재가 모두 키를 요구하며, 키가 없으면 `initialize` 부터 403이라 연결 자체가 실패한다. MCP Inspector 등으로 점검할 때도 헤더를 먼저 등록해야 한다.
 
@@ -403,7 +413,7 @@ src/main/java/com/example/webflux/
 ├── repository/
 │   └── DocumentMetadataRepository.java
 ├── security/
-│   └── EgovApiSecurityFilter.java            # WebFilter: REST localhost 제한 + MCP 엔드포인트 API 키 검증
+│   └── EgovApiSecurityFilter.java            # WebFilter: REST localhost 제한 + MCP 엔드포인트 Origin·API 키 검증
 ├── service/
 │   ├── EgovDateTimeService.java
 │   ├── EgovDocumentIngestService.java
