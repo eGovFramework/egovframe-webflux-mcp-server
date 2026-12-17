@@ -223,6 +223,8 @@ public class EgovDocumentSearchServiceImpl extends EgovAbstractServiceImpl imple
                     resolved, chunkCount, rows.size(), head.getIndexedAt(), origin, summary);
 
         }).subscribeOn(Schedulers.boundedElastic())
+          // 리소스 읽기는 안내 문구로 응답한다. 원인은 로그로만 남긴다.
+          .doOnError(e -> log.warn("문서 개요 조회 실패", e))
           .onErrorReturn("문서 개요 조회 중 오류가 발생했습니다.");
     }
 
@@ -230,6 +232,8 @@ public class EgovDocumentSearchServiceImpl extends EgovAbstractServiceImpl imple
     public Mono<List<String>> listIndexedFilenames() {
         return Mono.fromCallable(() -> List.copyOf(countChunksByFile().keySet()))
                 .subscribeOn(Schedulers.boundedElastic())
+                // 자동완성 후보는 없어도 사용자가 직접 입력하면 되므로 빈 목록으로 응답한다.
+                .doOnError(e -> log.warn("자동완성용 파일명 조회 실패 - 빈 후보로 응답", e))
                 .onErrorReturn(List.of());
     }
 
@@ -274,23 +278,18 @@ public class EgovDocumentSearchServiceImpl extends EgovAbstractServiceImpl imple
      * 
      * 한 페이지가 여러 청크로 나뉘거나 너무 짧아 임베딩에서 제외되는 경우가 있어 실제 벡터 청크 수와 다르다.
      *
-     * 집계 실패 시 빈 맵을 반환한다(도구 호출 자체를 실패시키지 않는다)
+     * 집계 실패는 예외로 전달한다. 빈 맵으로 바꾸면 describeKnowledgeBase 가 DB 장애를
+     * "인덱싱된 문서가 없습니다"라는 정상 결과로 돌려준다. 실패를 어떻게 응답할지는 호출하는 쪽이 정한다.
      */
     private Map<String, Long> countChunksByFile() {
         String sql = "SELECT metadata->>'source' AS filename, COUNT(*) AS chunk_count FROM "
                 + vectorStoreTable + " GROUP BY 1";
-        try {
-            Map<String, Long> result = new LinkedHashMap<>();
-            jdbcTemplate.query(sql, rs -> {
-                String filename = rs.getString("filename");
-                result.put(filename != null ? filename : "(출처 미상)", rs.getLong("chunk_count"));
-            });
-            return result;
-        }
-        catch (Exception e) {
-            log.warn("파일별 청크 수 집계 실패 - 빈 목록으로 응답: {}", e.getMessage());
-            return Map.of();
-        }
+        Map<String, Long> result = new LinkedHashMap<>();
+        jdbcTemplate.query(sql, rs -> {
+            String filename = rs.getString("filename");
+            result.put(filename != null ? filename : "(출처 미상)", rs.getLong("chunk_count"));
+        });
+        return result;
     }
 
     /**
