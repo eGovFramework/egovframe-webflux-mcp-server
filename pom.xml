@@ -124,12 +124,13 @@
 		<!--
 			MS Word(.docx) 문서 파싱용. EgovDocxDocumentReader 의 XWPFDocument/XWPFWordExtractor.
 
-			POI 는 egovframe-rte-fdl-excel 의 전이 의존성으로도 들어오지만 그 경로를 쓰면 안 된다.
-			fdl-excel 이 spring-webmvc + jakarta.servlet-api 를 함께 끌고 오는데,
-			Spring Boot 의 WebApplicationType.deduceFromClasspath() 는 DispatcherServlet 이 보이면
-			REACTIVE 판정을 포기하고 SERVLET 으로 떨어진다. 이 프로젝트는 WebFlux 라 서블릿 컨테이너가
-			없으므로 기동이 실패한다. 'no ServletWebServerFactory bean defined' 가 뜬다.
-			(그 밖에 spring-orm, mybatis, ibatis-sqlmap, commons-vfs2, jxls 도 함께 들어온다.)
+			POI 는 egovframe-rte-fdl-excel 의 전이 의존성으로도 들어오지만 그 경로를 쓰지 않는다.
+			fdl-excel 은 spring-webmvc 를 compile 범위로 끌고 온다(그 밖에 spring-orm, mybatis,
+			ibatis-sqlmap, commons-vfs2, jxls 도 함께 들어온다). jakarta.servlet-api 는 provided 범위라
+			따라오지 않으므로 이것만으로는 WebFlux 로 정상 기동한다. 그러나 다른 의존성이 서블릿 API 를
+			가져오는 순간 DispatcherServlet 이 로드되고, Spring Boot 의 WebApplicationType.deduceFromClasspath()
+			는 REACTIVE 판정을 포기하고 SERVLET 으로 떨어진다. 이 프로젝트에는 서블릿 컨테이너가 없으므로
+			기동이 'Unable to start web server ... missing ServletWebServerFactory bean' 으로 실패한다.
 
 			버전은 적지 않는다. parent 가 egovframe-rte-root 를 BOM 으로 import 하고 그 BOM 이
 			poi·poi-ooxml 을 관리하므로, 실행환경이 정한 값을 그대로 받는다.
