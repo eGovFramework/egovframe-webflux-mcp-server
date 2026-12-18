@@ -131,7 +131,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
         annotations = @McpTool.McpAnnotations(
                 readOnlyHint = false,
                 destructiveHint = true,    // 변경된 페이지의 기존 벡터를 삭제한 뒤 다시 삽입
-                openWorldHint = true)      // 서버 벡터 DB(PgVector)에 영향을 미치는 쓰기 작업
+                openWorldHint = false)     // 서버 내부 벡터 DB(PgVector)에만 쓰고 외부 시스템에는 접근하지 않는다
     )
     public Mono<String> ingestDocument(
             McpAsyncRequestContext ctx,
