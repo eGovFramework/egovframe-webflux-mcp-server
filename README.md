@@ -53,7 +53,7 @@ MCP 클라이언트의 요청에 따라 문서 검색·적재 도구를 노출�
 | 서버 포트 | 9090 |
 | MCP 타입 | ASYNC / STREAMABLE HTTP |
 | 벡터 DB | PostgreSQL + PGVector (localhost:5434, DB: mcpdb) |
-| 임베딩 모델 | ONNX (ko-sroberta 계열, 768차원, jar 외부 경로) |
+| 임베딩 모델 | ONNX (예: jhgan/ko-sroberta-multitask, 768차원, jar 외부 경로) |
 
 ---
 
@@ -110,7 +110,7 @@ uv run optimum-cli export onnx --model <모델 ID> ./model
 # ./model 의 파일 5개를 위 경로로 복사
 ```
 
-모델의 차원 수(`config.json` 의 `hidden_size`)와 `application.yml` 의 `spring.ai.vectorstore.pgvector.dimensions`(기본 768)는 같아야 한다. 이 프로젝트의 기본 설정은 `jhgan/ko-sroberta-multitask`(768차원)로 확인했다.
+모델의 차원 수(`config.json` 의 `hidden_size`)와 `application.yml` 의 `spring.ai.vectorstore.pgvector.dimensions`(기본 768)는 같아야 한다. `jhgan/ko-sroberta-multitask`(768차원)가 기본 설정에 맞는 모델의 예다. 모델을 바꾸면 이미 적재한 문서를 지우고 다시 적재한다. 변경 감지 해시가 원문 기준이라 그대로 두면 '변경 없음'으로 건너뛰고 이전 모델의 벡터가 남는다.
 
 모델의 토큰 상한(ko-sroberta 계열은 512)과 `app.document.chunk-size`는 함께 맞춰야 한다. 상한을 넘는 청크는 뒷부분이 잘려 검색되지 않는다. 자세한 내용은 `application.yml`의 `chunk-size` 주석 참고.
 

@@ -11,6 +11,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 
+import org.egovframe.rte.ai.core.document.EgovExtractionException;
 import org.egovframe.rte.fdl.cmmn.EgovAbstractServiceImpl;
 import org.springaicommunity.mcp.annotation.McpTool;
 import org.springaicommunity.mcp.annotation.McpToolParam;
@@ -212,6 +213,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                 || e instanceof PromptInjectionDetectedException
                 || e instanceof DocumentOverwriteForbiddenException
                 || e instanceof FileSignatureMismatchException
+                || e instanceof EgovExtractionException
                 || e instanceof IllegalArgumentException;   // Base64 디코딩 실패
     }
 
@@ -602,6 +604,10 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             log.info("[HWPX 추출] {} - {}자", filename, textContent.length());
             return List.of(new Document(textContent, meta));
 
+        } catch (EgovExtractionException e) {
+            // 파싱 전 검사에서 거부한 문서다. 감싸면 isRejection() 이 구분하지 못한다.
+            log.warn("[보안] 문서 검사에서 HWPX 적재 거부 - {}: {}", filename, e.getMessage());
+            throw e;
         } catch (Exception e) {
             log.error("[HWPX 추출] {} 처리 중 오류: {}", filename, e.getMessage());
             throw new RuntimeException("HWPX 추출 실패: " + e.getMessage(), e);
