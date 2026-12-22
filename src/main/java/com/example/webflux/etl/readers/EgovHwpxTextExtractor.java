@@ -5,6 +5,8 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import org.egovframe.rte.ai.core.document.EgovZipDocumentGuard;
+
 import kr.dogfoot.hwpxlib.object.HWPXFile;
 import kr.dogfoot.hwpxlib.reader.HWPXReader;
 import kr.dogfoot.hwpxlib.tool.textextractor.TextExtractMethod;
@@ -50,8 +52,13 @@ public final class EgovHwpxTextExtractor {
             .tableRowSeparatorAnd("\n")
             .tableCellSeparatorAnd(" | ");
 
-    /** 파일에서 추출 (디렉터리 스캔 경로). */
+    /**
+     * 파일에서 추출 (디렉터리 스캔 경로).
+     *
+     * hwpxlib 은 외부 엔티티를 그대로 해석하므로 반드시 EgovZipDocumentGuard 검사를 먼저 거친다.
+     */
     public static String extract(File file) throws Exception {
+        EgovZipDocumentGuard.defaults().check(file.toPath());
         HWPXFile hwpxFile = HWPXReader.fromFile(file);
         return TextExtractor.extract(
                 hwpxFile,
