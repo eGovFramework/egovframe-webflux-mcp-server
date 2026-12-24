@@ -7,6 +7,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -183,8 +184,15 @@ public class EgovDocumentManagementServiceImpl extends EgovAbstractServiceImpl i
                 log.info("벡터 저장소 저장 완료");
 
                 // 6단계: 처리된 문서 해시 저장 (Document 개별)
+                // 청크가 하나도 없는 파일은 해시를 남기지 않는다. 남기면 검색되지 않는 파일이
+                // 적재된 것으로 기록되고, 다음 재인덱싱에서도 '변경 없음'으로 건너뛴다.
+                Set<String> indexedSources = findIndexedSources(allDocuments, changedDocuments, transformedDocuments);
                 for (Document document : changedDocuments) {
-                    saveDocumentHash(document);
+                    if (indexedSources.contains((String) document.getMetadata().get("source"))) {
+                        saveDocumentHash(document);
+                    } else {
+                        removeDocumentHash(document);
+                    }
                 }
 
                 processedCount.set(transformedDocuments.size());
@@ -310,6 +318,42 @@ public class EgovDocumentManagementServiceImpl extends EgovAbstractServiceImpl i
             log.debug("문서 '{}' [{}] 해시 저장 완료: {}", filename, chunkIndex, newHash);
         } catch (Exception e) {
             log.error("문서 '{}' [{}] 해시 저장 실패", filename, chunkIndex, e);
+        }
+    }
+
+    /**
+     * 벡터 저장소에 청크가 있는 파일명을 모은다.
+     *
+     * 이번에 청크가 만들어진 파일과, 변경되지 않은 페이지가 남아 있는 PDF 가 해당한다.
+     * 뒤의 경우를 빼면 본문이 짧은 페이지 하나만 바뀐 PDF 가 '적재되지 않은 파일'로 잘못 판정된다.
+     */
+    private Set<String> findIndexedSources(List<Document> allDocuments, List<Document> changedDocuments,
+            List<Document> chunks) {
+        Set<String> changedIds = changedDocuments.stream().map(Document::getId).collect(Collectors.toSet());
+        Stream<Document> unchanged = allDocuments.stream()
+                .filter(d -> d.getText() != null && !d.getText().isBlank())
+                .filter(d -> !changedIds.contains(d.getId()));
+        return Stream.concat(chunks.stream(), unchanged)
+                .map(d -> (String) d.getMetadata().get("source"))
+                .collect(Collectors.toSet());
+    }
+
+    /**
+     * 청크가 만들어지지 않은 문서의 해시 행을 지운다.
+     *
+     * 이전 벡터는 2-1단계에서 이미 지웠다. 예전 해시가 남아 있으면 파일을 이전 내용으로
+     * 되돌렸을 때 '변경 없음'으로 판정되어 다시 적재되지 않는다.
+     */
+    private void removeDocumentHash(Document document) {
+        String filename = (String) document.getMetadata().get("source");
+        int chunkIndex = getChunkIndex(document);
+        log.warn("문서 '{}' [{}] 생성된 청크가 없어 적재되지 않았습니다. "
+                + "본문이 너무 짧은지(min-chunk-length-to-embed 이하) 확인하세요.", filename, chunkIndex);
+        try {
+            metadataRepository.findByFilenameAndChunkIndex(filename, chunkIndex)
+                    .ifPresent(metadataRepository::delete);
+        } catch (Exception e) {
+            log.error("문서 '{}' [{}] 해시 삭제 실패", filename, chunkIndex, e);
         }
     }
 
