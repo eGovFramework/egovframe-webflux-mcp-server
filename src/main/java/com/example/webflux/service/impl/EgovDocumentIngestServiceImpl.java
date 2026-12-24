@@ -37,6 +37,7 @@ import com.example.webflux.util.DocumentIngestFailedException;
 import com.example.webflux.util.DocumentOverwriteForbiddenException;
 import com.example.webflux.util.EgovFileSignatureValidator;
 import com.example.webflux.util.FileSignatureMismatchException;
+import com.example.webflux.util.NoEmbeddableContentException;
 import com.example.webflux.util.EgovStaleVectorCleaner;
 import com.example.webflux.util.PromptInjectionDetectedException;
 import com.example.webflux.util.EgovPromptInjectionDetector;
@@ -97,6 +98,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
 
     // 파이프라인 내 rawDocuments + chunks + summary를 함께 전달하기 위한 내부 레코드
     private record IngestContext(List<Document> rawDocuments, List<Document> chunks, String summary) {}
+
+    // 변경 감지 결과. hasUnchangedPages 는 이미 적재되어 있고 이번에 바뀌지 않은 페이지가 있는지(PDF)를 뜻한다.
+    private record ChangeResult(List<Document> changedDocuments, boolean hasUnchangedPages) {}
 
     /**
      * 클라이언트 로컬 문서를 base64로 수신하여 서버 벡터 DB에 임베딩한다.
@@ -171,6 +175,11 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             List<Document> rawDocuments = extractDocuments(fileBytes, filename, mimeType, clientId);
             log.info("[적재][{}] 텍스트 추출 완료 - {}페이지", jobId, rawDocuments.size());
 
+            if (rawDocuments.isEmpty()) {
+                throw new NoEmbeddableContentException(
+                        "추출된 텍스트가 없습니다. 빈 문서이거나 스캔 이미지로만 된 문서인지 확인하세요.");
+            }
+
             // 자연어 프롬프트 인젝션 의심 패턴 검사
             checkPromptInjection(rawDocuments, jobId, filename);
 
@@ -182,16 +191,16 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             List<Document> changedDocuments = filterChangedDocuments(rawDocuments, filename);
             log.info("[적재][{}] 변경 감지 - 전체: {}페이지, 변경: {}페이지",
                     jobId, rawDocuments.size(), changedDocuments.size());
-            return changedDocuments;
+            return new ChangeResult(changedDocuments, changedDocuments.size() < rawDocuments.size());
         })
         .subscribeOn(Schedulers.boundedElastic())
-        .flatMap(changedDocuments -> {
-            if (changedDocuments.isEmpty()) {
+        .flatMap(changes -> {
+            if (changes.changedDocuments().isEmpty()) {
                 log.info("[적재][{}] 변경된 페이지 없음 - 임베딩 생략", jobId);
                 return Mono.just(String.format(
                         "[%s] %s - 변경된 내용이 없어 임베딩을 생략합니다.", jobId, filename));
             }
-            return runPipeline(ctx, changedDocuments, filename, clientId, jobId);
+            return runPipeline(ctx, changes, filename, clientId, jobId);
         })
         .doOnError(e -> log.error("[적재][{}] 처리 중 오류 발생 - {}", jobId, e.getMessage(), e))
         // 거부·실패는 반드시 예외로 끝낸다. Mono.just 로 사유 문자열을 돌려주면
@@ -213,6 +222,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                 || e instanceof PromptInjectionDetectedException
                 || e instanceof DocumentOverwriteForbiddenException
                 || e instanceof FileSignatureMismatchException
+                || e instanceof NoEmbeddableContentException
                 || e instanceof EgovExtractionException
                 || e instanceof IllegalArgumentException;   // Base64 디코딩 실패
     }
@@ -231,8 +241,10 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
      * 클라이언트 화면은 이 문자열을 그대로 그린다.
      * 따라서 여기 문구를 고치면 전용 클라이언트 화면에 바로 반영된다.
      */
-    private Mono<String> runPipeline(McpAsyncRequestContext ctx, List<Document> changedDocuments,
+    private Mono<String> runPipeline(McpAsyncRequestContext ctx, ChangeResult changes,
             String filename, String clientId, String jobId) {
+
+        List<Document> changedDocuments = changes.changedDocuments();
 
         // 1.5단계: 정규화 후 민감정보(PII) 마스킹 (마스킹은 기본 비활성)
         // Sampling 이 문서 내용을 클라이언트 LLM 에 보내므로 그보다 먼저 적용한다.
@@ -267,6 +279,16 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                     // 3단계: 청킹. 정규화와 마스킹은 1.5단계에서 끝난 문서를 그대로 쓴다.
                     List<Document> chunks = documentChunkTransformer.apply(entry.getKey());
                     log.info("[적재][{}] 청킹 완료 - {}개 청크", jobId, chunks.size());
+
+                    // 청크가 하나도 없으면 실패로 끝낸다. 기존 벡터를 지우기 전에 확인하므로
+                    // 같은 이름으로 이미 적재된 내용은 그대로 남는다. 해시도 저장하지 않는다.
+                    // 바뀌지 않은 페이지가 남은 PDF 는 문서 자체는 적재되어 있으므로 계속 진행해
+                    // 바뀐 페이지의 이전 벡터만 정리한다.
+                    if (chunks.isEmpty() && !changes.hasUnchangedPages()) {
+                        throw new NoEmbeddableContentException(
+                                "임베딩할 수 있는 본문이 없습니다. 문서가 너무 짧습니다(최소 길이 이하). "
+                                        + "내용을 보강한 뒤 다시 적재하세요.");
+                    }
                     return new IngestContext(changedDocuments, chunks, entry.getValue());
                 }).subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(ctx3 ->
@@ -285,17 +307,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                             staleVectorCleaner.deleteBySource(filename);
                         }
                     }
-                    if (ctx3.chunks().isEmpty()) {
-                        // 청크가 하나도 생성되지 않은 경우(예: 본문이 min-chunk-length-to-embed 미만)
-                        // 메타데이터(해시)를 저장하면 이후 재적재 시 '변경 없음'으로 영구 스킵되어
-                        // 문서가 끝내 인덱싱되지 않는다. 따라서 해시를 남기지 않는다.
-                        log.warn("[적재][{}] {} - 생성된 청크가 없어 벡터·메타데이터를 저장하지 않습니다. "
-                                + "본문이 너무 짧거나(min-chunk-length-to-embed 미만) 추출된 텍스트가 없습니다.",
-                                jobId, filename);
-                        return ctx3;
+                    if (!ctx3.chunks().isEmpty()) {
+                        pgVectorStore.add(ctx3.chunks());
                     }
-
-                    pgVectorStore.add(ctx3.chunks());
                     saveMetadata(filename, ctx3.rawDocuments(), ctx3.summary(), clientId);
                     log.info("[적재][{}] 임베딩 완료 - {}개 청크 저장", jobId, ctx3.chunks().size());
                     return ctx3;
@@ -365,11 +379,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
      */
     private String buildReturnMessage(String jobId, String filename, int chunkCount, String summary) {
         if (chunkCount == 0) {
-            // 성공 메시지를 돌려주면 LLM·사용자가 적재된 것으로 오인한다. 실제로는 검색 대상이 되지 않는다.
+            // 바뀌지 않은 페이지가 남은 PDF 만 여기로 온다. 문서 전체에 청크가 없으면 앞에서 실패로 끝난다.
             return String.format(
-                    "[%s] %s 적재되지 않았습니다 - 임베딩 가능한 본문이 없습니다. "
-                            + "문서가 너무 짧거나(최소 길이 미만) 텍스트 추출 결과가 비어 있습니다. "
-                            + "내용을 보강한 뒤 다시 적재하세요.",
+                    "[%s] %s 갱신 완료 - 변경된 페이지에 임베딩할 본문이 없어 이전 내용만 정리했습니다.",
                     jobId, filename);
         }
 

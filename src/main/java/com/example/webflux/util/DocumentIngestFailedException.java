@@ -9,7 +9,7 @@ package com.example.webflux.util;
  *
  * 사유별로 던지는 예외는 따로 있다
  * (`UnsupportedFileTypeException` · `PromptInjectionDetectedException` · `DocumentOverwriteForbiddenException` ·
- * `FileSignatureMismatchException`). 이 클래스는 그것들을 감싸 jobId · 파일명을 붙인 최종 메시지를 만드는 용도다.
+ * `FileSignatureMismatchException` · `NoEmbeddableContentException`). 이 클래스는 그것들을 감싸 jobId · 파일명을 붙인 최종 메시지를 만드는 용도다.
  */
 public class DocumentIngestFailedException extends RuntimeException {
 
