@@ -204,7 +204,18 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                 return Mono.just(String.format(
                         "[%s] %s - 변경된 내용이 없어 임베딩을 생략합니다.", jobId, filename));
             }
-            return runPipeline(ctx, changes, filename, jobId);
+            return runPipeline(ctx, changes, filename, jobId)
+                // 진행률 알림(1~4단계)은 부가 기능이다. 특히 마지막(4/4) 알림은 저장
+                // 트랜잭션 커밋 이후의 부가 알림이므로, 알림 실패가 적재 실패로
+                // 전달되면 저장·교체는 완료됐는데 클라이언트에는 실패로 도착한다.
+                // 알림 실패만 골라 WARN 로그를 남기고 표준 성공 결과를 반환한다.
+                // 다른 원인의 에러는 아래 onErrorMap 이 그대로 처리한다.
+                .onErrorResume(ErrorEnvelope.class, e -> {
+                    log.warn("[적재][{}] 마지막 진행률 알림 전송 실패 - {}: {}",
+                            jobId, filename, e.getMessage());
+                    return Mono.just(buildReturnMessage(jobId, filename,
+                            e.chunkCount(), e.summary()));
+                });
         })
         .doOnError(e -> log.error("[적재][{}] 처리 중 오류 발생 - {}", jobId, e.getMessage(), e))
         // 거부·실패는 반드시 예외로 끝낸다. Mono.just 로 사유 문자열을 돌려주면
@@ -304,10 +315,42 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                     return ctx3;
                 }).subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(ctx3 ->
+                    // 마지막(4/4) 알림은 저장 트랜잭션 커밋 이후의 부가 알림이다. 실패는
+                    // ErrorEnvelope 로 감싸 체인 끝(ingestDocument)의 onErrorResume 이
+                    // 표준 성공 결과를 만들 수 있게 한다. 알림 실패가 적재 실패로
+                    // 오인되어 저장·교체 완료 후에도 실패로 전달되는 것을 막는다.
                     ctx.progress(spec -> spec.progress(4).total(PROGRESS_TOTAL_STEPS)
                             .message("임베딩 완료 (" + ctx3.chunks().size() + "개 청크 저장)"))
+                       .onErrorMap(e -> e instanceof ErrorEnvelope
+                               ? e
+                               : new ErrorEnvelope(e, ctx3.chunks().size(), ctx3.summary()))
                        .thenReturn(buildReturnMessage(jobId, filename, ctx3.chunks().size(), ctx3.summary()))
                 );
+    }
+
+    /**
+     * 마지막(4/4) 진행률 알림 전송 실패 신호. 파이프라인 안에서만 만들어지고
+     * {@link #ingestDocument} 체인의 onErrorResume 에서만 소비된다.
+     * 알림 실패가 적재 실패("적재 중 오류가 발생했습니다")로 전달되는 것을 막는다.
+     * 마지막 알림 실패 시에도 표준 성공 응답을 만들 수 있게 청크 수·요약을 싣는다.
+     */
+    private static final class ErrorEnvelope extends RuntimeException {
+        private final int chunkCount;
+        private final String summary;
+
+        ErrorEnvelope(Throwable cause, int chunkCount, String summary) {
+            super(cause.getMessage(), cause);
+            this.chunkCount = chunkCount;
+            this.summary = summary;
+        }
+
+        int chunkCount() {
+            return chunkCount;
+        }
+
+        String summary() {
+            return summary;
+        }
     }
 
     // 이하 내부 보조 메서드
