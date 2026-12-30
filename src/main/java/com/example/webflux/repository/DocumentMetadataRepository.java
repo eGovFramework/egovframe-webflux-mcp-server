@@ -18,6 +18,9 @@ public interface DocumentMetadataRepository extends JpaRepository<DocumentMetada
     @Transactional
     void deleteByFilename(String filename);
 
+    @Transactional
+    void deleteByFilenameAndChunkIndex(String filename, int chunkIndex);
+
     /** 페이지 수가 줄어든 PDF 에서 사라진 페이지의 해시 행을 지운다. chunkIndex 는 page_number - 1 이다. */
     @Transactional
     void deleteByFilenameAndChunkIndexGreaterThanEqual(String filename, int chunkIndex);

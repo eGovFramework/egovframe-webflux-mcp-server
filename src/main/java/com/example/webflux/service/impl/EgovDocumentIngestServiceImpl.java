@@ -5,6 +5,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.BitSet;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -22,6 +23,8 @@ import org.springframework.ai.reader.pdf.config.PdfDocumentReaderConfig;
 import org.springframework.ai.vectorstore.pgvector.PgVectorStore;
 import org.springframework.core.io.ByteArrayResource;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.PlatformTransactionManager;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import com.example.webflux.etl.readers.EgovDocxTextExtractor;
 import com.example.webflux.etl.readers.EgovHwpStructuredExtractor;
@@ -87,6 +90,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
     private final PgVectorStore pgVectorStore;
     private final DocumentMetadataRepository metadataRepository;
     private final EgovStaleVectorCleaner staleVectorCleaner;
+    private final PlatformTransactionManager transactionManager;
 
     private static final int PROGRESS_TOTAL_STEPS = 4;
 
@@ -96,11 +100,11 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
     private static final Set<String> SUPPORTED_EXTENSIONS =
             Set.of(".pdf", ".md", ".txt", ".docx", ".hwpx", ".hwp");
 
-    // 파이프라인 내 rawDocuments + chunks + summary를 함께 전달하기 위한 내부 레코드
-    private record IngestContext(List<Document> rawDocuments, List<Document> chunks, String summary) {}
+    private record IngestContext(List<Document> chunks, String summary) {}
 
-    // 변경 감지 결과. hasUnchangedPages 는 이미 적재되어 있고 이번에 바뀌지 않은 페이지가 있는지(PDF)를 뜻한다.
-    private record ChangeResult(List<Document> changedDocuments, boolean hasUnchangedPages) {}
+    // PDF 는 미변경 페이지와 실제 청크가 생긴 페이지만 남긴다. 비트 위치는 chunkIndex(페이지 번호 - 1)다.
+    private record ChangeResult(List<Document> changedDocuments, List<DocumentMetadata> replacements,
+            BitSet retainedPdfPages) {}
 
     /**
      * 클라이언트 로컬 문서를 base64로 수신하여 서버 벡터 DB에 임베딩한다.
@@ -158,7 +162,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             validateFileType(filename, jobId);
 
             // 0단계: 타 클라이언트(또는 REST 경로)가 적재한 문서의 덮어쓰기 차단
-            checkOverwriteOwnership(filename, clientId, jobId);
+            Map<Integer, DocumentMetadata> existing = loadOwnedMetadata(filename, clientId, jobId);
 
             // 1단계: mimeType에 따라 content 처리 (텍스트: UTF-8 변환, 바이너리: base64 디코딩)
             byte[] fileBytes = isTextMimeType(mimeType, filename)
@@ -183,24 +187,35 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             // 자연어 프롬프트 인젝션 의심 패턴 검사
             checkPromptInjection(rawDocuments, jobId, filename);
 
-            // PDF 페이지 수가 줄었으면 사라진 뒤쪽 페이지를 정리한다. 아래 변경 감지와 4단계 삭제는
-            // 지금 읽힌 페이지만 다루므로, 남은 페이지가 모두 '변경 없음'이어도 여기서 지워야 한다.
-            removeDroppedPdfPages(filename, rawDocuments, jobId);
-
-            // SHA-256 해시 비교로 변경된 페이지만 선별. 변경되지 않은 페이지는 다시 임베딩하지 않는다
-            List<Document> changedDocuments = filterChangedDocuments(rawDocuments, filename);
+            // 해시 비교로 변경된 페이지만 선별. 변경되지 않은 페이지는 다시 임베딩하지 않는다
+            ChangeResult changes = filterChangedDocuments(rawDocuments, existing, filename, clientId);
             log.info("[적재][{}] 변경 감지 - 전체: {}페이지, 변경: {}페이지",
-                    jobId, rawDocuments.size(), changedDocuments.size());
-            return new ChangeResult(changedDocuments, changedDocuments.size() < rawDocuments.size());
+                    jobId, rawDocuments.size(), changes.changedDocuments().size());
+            return changes;
         })
         .subscribeOn(Schedulers.boundedElastic())
         .flatMap(changes -> {
             if (changes.changedDocuments().isEmpty()) {
+                // 남은 페이지가 모두 그대로여도 중간에 빈 쪽이 생기거나 뒤쪽 페이지가 사라질 수 있다.
+                if (!changes.retainedPdfPages().isEmpty()) {
+                    replaceDocument(filename, changes, List.of(), null);
+                }
                 log.info("[적재][{}] 변경된 페이지 없음 - 임베딩 생략", jobId);
                 return Mono.just(String.format(
                         "[%s] %s - 변경된 내용이 없어 임베딩을 생략합니다.", jobId, filename));
             }
-            return runPipeline(ctx, changes, filename, clientId, jobId);
+            return runPipeline(ctx, changes, filename, jobId)
+                // 진행률 알림(1~4단계)은 부가 기능이다. 특히 마지막(4/4) 알림은 저장
+                // 트랜잭션 커밋 이후의 부가 알림이므로, 알림 실패가 적재 실패로
+                // 전달되면 저장·교체는 완료됐는데 클라이언트에는 실패로 도착한다.
+                // 알림 실패만 골라 WARN 로그를 남기고 표준 성공 결과를 반환한다.
+                // 다른 원인의 에러는 아래 onErrorMap 이 그대로 처리한다.
+                .onErrorResume(ErrorEnvelope.class, e -> {
+                    log.warn("[적재][{}] 마지막 진행률 알림 전송 실패 - {}: {}",
+                            jobId, filename, e.getMessage());
+                    return Mono.just(buildReturnMessage(jobId, filename,
+                            e.chunkCount(), e.summary()));
+                });
         })
         .doOnError(e -> log.error("[적재][{}] 처리 중 오류 발생 - {}", jobId, e.getMessage(), e))
         // 거부·실패는 반드시 예외로 끝낸다. Mono.just 로 사유 문자열을 돌려주면
@@ -242,7 +257,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
      * 따라서 여기 문구를 고치면 전용 클라이언트 화면에 바로 반영된다.
      */
     private Mono<String> runPipeline(McpAsyncRequestContext ctx, ChangeResult changes,
-            String filename, String clientId, String jobId) {
+            String filename, String jobId) {
 
         List<Document> changedDocuments = changes.changedDocuments();
 
@@ -256,9 +271,7 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
         // 마스킹을 정규화보다 앞에 두면 그런 번호가 Sampling 요청에 원문으로 실린다.
         // 여기서 만든 문서를 Sampling 입력과 저장용 청킹에 함께 쓴다.
         //
-        // 해시 저장과 구버전 벡터 삭제는 원본(changedDocuments)을 기준으로 해야 하므로 원본은 따로 둔다.
-        // 마스킹본으로 해시를 남기면 다음 적재 때 원본 해시와 달라 매번 '변경'으로 판정된다.
-        // 정규화는 새 Document 를 만들어 돌려주므로 changedDocuments 의 본문은 바뀌지 않는다.
+        // 변경 감지 단계에서 계산한 원본 해시를 저장해야 다음 적재 때 마스킹본과 비교하지 않는다.
         List<Document> maskedDocuments = piiMaskingTransformer.apply(
                 contentFormatTransformer.apply(changedDocuments));
 
@@ -284,12 +297,12 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                     // 같은 이름으로 이미 적재된 내용은 그대로 남는다. 해시도 저장하지 않는다.
                     // 바뀌지 않은 페이지가 남은 PDF 는 문서 자체는 적재되어 있으므로 계속 진행해
                     // 바뀐 페이지의 이전 벡터만 정리한다.
-                    if (chunks.isEmpty() && !changes.hasUnchangedPages()) {
+                    if (chunks.isEmpty() && changes.retainedPdfPages().isEmpty()) {
                         throw new NoEmbeddableContentException(
                                 "임베딩할 수 있는 본문이 없습니다. 문서가 너무 짧습니다(최소 길이 이하). "
                                         + "내용을 보강한 뒤 다시 적재하세요.");
                     }
-                    return new IngestContext(changedDocuments, chunks, entry.getValue());
+                    return new IngestContext(chunks, entry.getValue());
                 }).subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(ctx3 ->
                     ctx.progress(spec -> spec.progress(3).total(PROGRESS_TOTAL_STEPS)
@@ -297,80 +310,118 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                        .thenReturn(ctx3)
                 )
                 .flatMap(ctx3 -> Mono.fromCallable(() -> {
-                    // 4단계: 변경 페이지의 구버전 벡터를 삭제한 뒤 새 청크 임베딩
-                    // 전체 파일 삭제(deleteBySource) 대신 변경된 페이지만 삭제
-                    for (Document doc : ctx3.rawDocuments()) {
-                        Object pageNum = doc.getMetadata().get("page_number");
-                        if (pageNum instanceof Integer p) {
-                            staleVectorCleaner.deleteBySourceAndPage(filename, p);
-                        } else {
-                            staleVectorCleaner.deleteBySource(filename);
-                        }
-                    }
-                    if (!ctx3.chunks().isEmpty()) {
-                        pgVectorStore.add(ctx3.chunks());
-                    }
-                    saveMetadata(filename, ctx3.rawDocuments(), ctx3.summary(), clientId);
+                    replaceDocument(filename, changes, ctx3.chunks(), ctx3.summary());
                     log.info("[적재][{}] 임베딩 완료 - {}개 청크 저장", jobId, ctx3.chunks().size());
                     return ctx3;
                 }).subscribeOn(Schedulers.boundedElastic()))
                 .flatMap(ctx3 ->
+                    // 마지막(4/4) 알림은 저장 트랜잭션 커밋 이후의 부가 알림이다. 실패는
+                    // ErrorEnvelope 로 감싸 체인 끝(ingestDocument)의 onErrorResume 이
+                    // 표준 성공 결과를 만들 수 있게 한다. 알림 실패가 적재 실패로
+                    // 오인되어 저장·교체 완료 후에도 실패로 전달되는 것을 막는다.
                     ctx.progress(spec -> spec.progress(4).total(PROGRESS_TOTAL_STEPS)
                             .message("임베딩 완료 (" + ctx3.chunks().size() + "개 청크 저장)"))
+                       .onErrorMap(e -> e instanceof ErrorEnvelope
+                               ? e
+                               : new ErrorEnvelope(e, ctx3.chunks().size(), ctx3.summary()))
                        .thenReturn(buildReturnMessage(jobId, filename, ctx3.chunks().size(), ctx3.summary()))
                 );
+    }
+
+    /**
+     * 마지막(4/4) 진행률 알림 전송 실패 신호. 파이프라인 안에서만 만들어지고
+     * {@link #ingestDocument} 체인의 onErrorResume 에서만 소비된다.
+     * 알림 실패가 적재 실패("적재 중 오류가 발생했습니다")로 전달되는 것을 막는다.
+     * 마지막 알림 실패 시에도 표준 성공 응답을 만들 수 있게 청크 수·요약을 싣는다.
+     */
+    private static final class ErrorEnvelope extends RuntimeException {
+        private final int chunkCount;
+        private final String summary;
+
+        ErrorEnvelope(Throwable cause, int chunkCount, String summary) {
+            super(cause.getMessage(), cause);
+            this.chunkCount = chunkCount;
+            this.summary = summary;
+        }
+
+        int chunkCount() {
+            return chunkCount;
+        }
+
+        String summary() {
+            return summary;
+        }
     }
 
     // 이하 내부 보조 메서드
 
     /**
-     * 갱신된 PDF 의 페이지 수가 이전보다 줄었으면, 사라진 뒤쪽 페이지의 벡터와 해시 행을 지운다.
-     * page_number 가 없는 형식(DOCX·HWP·HWPX·MD·TXT)은 파일 하나가 한 단위라 해당이 없다.
+     * 검증과 Sampling 이후 boundedElastic 에서만 호출한다. Mono 생성이 아니라 JDBC 와 JPA 가
+     * 실행되는 같은 스레드에서 트랜잭션을 열어, 일부 청크 저장이나 커밋 실패도 함께 롤백한다.
      */
-    private void removeDroppedPdfPages(String filename, List<Document> rawDocuments, String jobId) {
-        int lastPage = rawDocuments.stream()
-                .map(doc -> doc.getMetadata().get("page_number"))
-                .filter(Integer.class::isInstance)
-                .mapToInt(page -> (Integer) page)
-                .max()
-                .orElse(0);
-        if (lastPage == 0) {
-            return;
+    private void replaceDocument(String filename, ChangeResult changes, List<Document> chunks, String summary) {
+        BitSet pages = changes.retainedPdfPages();
+        for (Document chunk : chunks) {
+            if (chunk.getMetadata().get("page_number") instanceof Integer page) {
+                pages.set(page - 1);
+            }
         }
-        int removed = staleVectorCleaner.deletePagesAfter(filename, lastPage);
+
+        new TransactionTemplate(transactionManager).executeWithoutResult(status -> {
+            if (!pages.isEmpty()) {
+                removeDroppedPdfPages(filename, pages);
+                for (DocumentMetadata meta : changes.replacements()) {
+                    if (pages.get(meta.getChunkIndex())) {
+                        staleVectorCleaner.deleteBySourceAndPage(filename, meta.getChunkIndex() + 1);
+                    }
+                }
+            } else {
+                staleVectorCleaner.deleteBySource(filename);
+            }
+
+            if (!chunks.isEmpty()) {
+                pgVectorStore.add(chunks);
+            }
+            for (DocumentMetadata meta : changes.replacements()) {
+                // 청크가 없는 쪽의 해시를 남기면 다음 적재 때 임베딩된 미변경 페이지로 잘못 판정한다.
+                if (!pages.isEmpty() && !pages.get(meta.getChunkIndex())) continue;
+                meta.setIndexedAt(LocalDateTime.now());
+                meta.setSummary(summary);
+                metadataRepository.save(meta);
+            }
+        });
+    }
+
+    private void removeDroppedPdfPages(String filename, BitSet pages) {
+        int lastPage = pages.length();
+        staleVectorCleaner.deletePagesAfter(filename, lastPage);
         metadataRepository.deleteByFilenameAndChunkIndexGreaterThanEqual(filename, lastPage);
-        if (removed > 0) {
-            log.info("[적재][{}] {} - 페이지 수 감소, {}페이지 뒤 데이터 정리", jobId, filename, lastPage);
+        for (int i = pages.nextClearBit(0); i < lastPage; i = pages.nextClearBit(i + 1)) {
+            staleVectorCleaner.deleteBySourceAndPage(filename, i + 1);
+            metadataRepository.deleteByFilenameAndChunkIndex(filename, i);
         }
     }
 
-    /**
-     * SHA-256 해시 비교로 변경된 문서(페이지)만 반환한다.
-     * 기존 document_metadata와 해시가 동일한 페이지는 결과에서 제외한다.
-     * 신규 파일(메타데이터 없음) 또는 해시 조회 실패 시 변경으로 간주한다.
-     */
-    private List<Document> filterChangedDocuments(List<Document> documents, String filename) {
+    /** 소유권 확인 때 읽은 해시와 비교한다. 변경된 원본의 해시는 저장할 때도 그대로 쓴다. */
+    private ChangeResult filterChangedDocuments(List<Document> documents, Map<Integer, DocumentMetadata> existing,
+            String filename, String clientId) {
         List<Document> changed = new ArrayList<>();
+        List<DocumentMetadata> replacements = new ArrayList<>();
+        BitSet pages = new BitSet();
         for (Document doc : documents) {
-            String content = doc.getText();
-            if (content == null || content.isBlank()) continue;
             Object pageNumber = doc.getMetadata().get("page_number");
-            int chunkIndex = (pageNumber instanceof Integer p) ? p - 1 : 0;
-            String newHash = DocumentHashUtil.calculateHash(content);
-            try {
-                Optional<DocumentMetadata> existing =
-                        metadataRepository.findByFilenameAndChunkIndex(filename, chunkIndex);
-                if (existing.isPresent() && newHash.equals(existing.get().getContentHash())) {
-                    log.debug("[적재] {} [{}] - 변경 없음", filename, chunkIndex);
-                } else {
-                    changed.add(doc);
-                }
-            } catch (Exception e) {
-                log.warn("[적재] {} [{}] 해시 조회 실패 - 변경으로 간주: {}", filename, chunkIndex, e.getMessage());
+            int index = pageNumber instanceof Integer p ? p - 1 : 0;
+            String hash = DocumentHashUtil.calculateHash(doc.getText());
+            DocumentMetadata old = existing.get(index);
+            if (old != null && hash.equals(old.getContentHash())) {
+                if (pageNumber != null) pages.set(index);
+            } else {
                 changed.add(doc);
+                replacements.add(new DocumentMetadata(old == null ? null : old.getId(),
+                        filename, index, hash, null, clientId, null));
             }
         }
-        return changed;
+        return new ChangeResult(changed, replacements, pages);
     }
 
     /**
@@ -401,9 +452,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
      *
      * existingOwner 가 null 이면 REST 재인덱싱이 넣은 문서다.
      */
-    private void checkOverwriteOwnership(String filename, String clientId, String jobId) {
-        List<DocumentMetadata> existing = metadataRepository.findByFilename(filename);
-        for (DocumentMetadata meta : existing) {
+    private Map<Integer, DocumentMetadata> loadOwnedMetadata(String filename, String clientId, String jobId) {
+        Map<Integer, DocumentMetadata> existing = new HashMap<>();
+        for (DocumentMetadata meta : metadataRepository.findByFilename(filename)) {
             String existingOwner = meta.getSourceClient();
             if (existingOwner == null || !existingOwner.equals(clientId)) {
                 log.warn("[적재][{}] 타 클라이언트 문서 덮어쓰기 시도 차단 - {} (기존 출처: {}, 요청: {})",
@@ -418,7 +469,9 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                         filename,
                         existingOwner == null ? "서버 REST 재인덱싱" : existingOwner));
             }
+            existing.put(meta.getChunkIndex(), meta);
         }
+        return existing;
     }
 
     private void checkPromptInjection(List<Document> rawDocuments, String jobId, String filename) {
@@ -532,16 +585,15 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
             List<Document> pages = reader.read();
             List<Document> result = new ArrayList<>();
 
-            for (int i = 0; i < pages.size(); i++) {
-                Document page = pages.get(i);
+            for (Document page : pages) {
                 String content = page.getText();
                 if (content == null || content.isBlank()) continue;
 
+                // 빈 쪽을 생략하는 리더의 실제 page_number 를 유지한다.
                 Map<String, Object> meta = new HashMap<>(page.getMetadata());
                 meta.put("source", filename);
                 meta.put("file_name", filename);
                 meta.put("type", "pdf");
-                meta.put("page_number", i + 1);
                 meta.put("upload_source", clientId);
                 result.add(new Document(content, meta));
             }
@@ -737,43 +789,4 @@ public class EgovDocumentIngestServiceImpl extends EgovAbstractServiceImpl imple
                 });
     }
 
-    /**
-     * 원본 문서(rawDocuments) 기준으로 메타데이터를 저장.
-     * summary를 document_metadata 테이블에 함께 저장.
-     */
-    private void saveMetadata(String filename, List<Document> rawDocuments, String summary, String clientId) {
-        for (Document doc : rawDocuments) {
-            String content = doc.getText();
-            if (content == null || content.isBlank()) continue;
-
-            Object pageNumber = doc.getMetadata().get("page_number");
-            int chunkIndex = (pageNumber instanceof Integer p) ? p - 1 : 0;
-
-            String hash = DocumentHashUtil.calculateHash(content);
-
-            try {
-                Optional<DocumentMetadata> existing =
-                        metadataRepository.findByFilenameAndChunkIndex(filename, chunkIndex);
-
-                DocumentMetadata meta;
-                if (existing.isPresent()) {
-                    meta = existing.get();
-                    meta.setContentHash(hash);
-                    meta.setIndexedAt(LocalDateTime.now());
-                    meta.setSourceClient(clientId);
-                    meta.setSummary(summary);
-                } else {
-                    meta = new DocumentMetadata(null, filename, chunkIndex, hash,
-                            LocalDateTime.now(), clientId, summary);
-                }
-
-                metadataRepository.save(meta);
-            } catch (Exception e) {
-                log.error("[메타데이터 저장] {} [{}] 실패: {}", filename, chunkIndex, e.getMessage());
-            }
-        }
-
-        log.info("[메타데이터 저장] {} - {}개 페이지/문서, 요약: {}자, clientId: {}",
-                filename, rawDocuments.size(), summary != null ? summary.length() : 0, clientId);
-    }
 }
